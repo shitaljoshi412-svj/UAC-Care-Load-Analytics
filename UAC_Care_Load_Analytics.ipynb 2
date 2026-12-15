@@ -1,0 +1,568 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "# System Capacity & Care Load Analytics for Unaccompanied Children\n",
+    "**Pipeline:** CBP custody \u2192 transfer to HHS \u2192 HHS care \u2192 discharge to sponsor\n",
+    "\n",
+    "This notebook covers: data ingestion, validation, derived capacity metrics, trend and stress analysis, KPIs, charts, a Streamlit dashboard (runs inside Colab), and auto-filled research paper / executive summary text.\n",
+    "\n",
+    "**How to run:** `Runtime \u2192 Run all`. When asked, upload the dataset CSV from the *Access Dataset* link."
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 1. Setup"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "!pip install -q streamlit plotly\n",
+    "import pandas as pd, numpy as np\n",
+    "import matplotlib.pyplot as plt\n",
+    "import plotly.express as px\n",
+    "import warnings; warnings.filterwarnings(\"ignore\")\n",
+    "plt.rcParams[\"figure.figsize\"] = (11, 4)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 2. Shared processing module\n",
+    "Written to `uac_utils.py` so the notebook **and** the Streamlit app use identical logic."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "%%writefile uac_utils.py\n",
+    "import pandas as pd, numpy as np\n",
+    "\n",
+    "COLMAP = {\n",
+    "    \"date\": \"date\",\n",
+    "    \"apprehended\": \"cbp_intake\",       # Children apprehended and placed in CBP custody\n",
+    "    \"in cbp\": \"cbp_custody\",           # Children in CBP custody\n",
+    "    \"transferred\": \"cbp_to_hhs\",       # Children transferred out of CBP custody\n",
+    "    \"in hhs\": \"hhs_care\",              # Children in HHS Care\n",
+    "    \"discharged\": \"hhs_discharged\",    # Children discharged from HHS Care\n",
+    "}\n",
+    "\n",
+    "def standardize_columns(df):\n",
+    "    new = {}\n",
+    "    for c in df.columns:\n",
+    "        k = str(c).lower().replace(\"*\", \"\").strip()\n",
+    "        if k == \"date\": new[c] = \"date\"\n",
+    "        elif \"apprehended\" in k: new[c] = \"cbp_intake\"\n",
+    "        elif \"transferred\" in k: new[c] = \"cbp_to_hhs\"\n",
+    "        elif \"discharged\" in k: new[c] = \"hhs_discharged\"\n",
+    "        elif \"in cbp\" in k: new[c] = \"cbp_custody\"\n",
+    "        elif \"in hhs\" in k: new[c] = \"hhs_care\"\n",
+    "    df = df.rename(columns=new)\n",
+    "    need = [\"date\",\"cbp_intake\",\"cbp_custody\",\"cbp_to_hhs\",\"hhs_care\",\"hhs_discharged\"]\n",
+    "    missing = [c for c in need if c not in df.columns]\n",
+    "    if missing: raise ValueError(f\"Could not map columns: {missing}. Found: {list(df.columns)}\")\n",
+    "    return df[need]\n",
+    "\n",
+    "def ingest(raw):\n",
+    "    \"\"\"Step 1: ingestion & structuring -> complete daily index.\"\"\"\n",
+    "    df = standardize_columns(raw.copy())\n",
+    "    df[\"date\"] = pd.to_datetime(df[\"date\"], errors=\"coerce\")\n",
+    "    df = df.dropna(subset=[\"date\"])\n",
+    "    for c in df.columns[1:]:\n",
+    "        df[c] = pd.to_numeric(df[c].astype(str).str.replace(\",\", \"\"), errors=\"coerce\")\n",
+    "    df = df.sort_values(\"date\")\n",
+    "    return df\n",
+    "\n",
+    "def validate(df):\n",
+    "    \"\"\"Step 2: quality checks. Returns (report dict, anomalies DataFrame).\"\"\"\n",
+    "    full = pd.date_range(df[\"date\"].min(), df[\"date\"].max(), freq=\"D\")\n",
+    "    rep = {\n",
+    "        \"rows\": len(df),\n",
+    "        \"date_min\": df[\"date\"].min(), \"date_max\": df[\"date\"].max(),\n",
+    "        \"duplicate_dates\": int(df[\"date\"].duplicated().sum()),\n",
+    "        \"missing_calendar_days\": int(len(full.difference(pd.DatetimeIndex(df[\"date\"].unique())))),\n",
+    "        \"null_values\": df.isna().sum().to_dict(),\n",
+    "    }\n",
+    "    d = df.drop_duplicates(\"date\", keep=\"last\").set_index(\"date\")\n",
+    "    viol1 = d[\"cbp_to_hhs\"] > d[\"cbp_custody\"]\n",
+    "    viol2 = d[\"hhs_discharged\"] > d[\"hhs_care\"]\n",
+    "    neg = (d.select_dtypes(\"number\") < 0).any(axis=1)\n",
+    "    rep[\"transfers_gt_cbp_custody\"] = int(viol1.sum())\n",
+    "    rep[\"discharges_gt_hhs_care\"] = int(viol2.sum())\n",
+    "    rep[\"negative_values\"] = int(neg.sum())\n",
+    "    an = pd.DataFrame({\"transfers_gt_cbp_custody\": viol1, \"discharges_gt_hhs_care\": viol2, \"negative_value\": neg})\n",
+    "    an = an[an.any(axis=1)]\n",
+    "    return rep, an\n",
+    "\n",
+    "def build_daily(df):\n",
+    "    \"\"\"Complete daily index. Stocks (custody/care) interpolated, flows filled with 0; imputed days flagged.\"\"\"\n",
+    "    d = df.drop_duplicates(\"date\", keep=\"last\").set_index(\"date\").sort_index()\n",
+    "    idx = pd.date_range(d.index.min(), d.index.max(), freq=\"D\")\n",
+    "    d = d.reindex(idx); d.index.name = \"date\"\n",
+    "    d[\"imputed\"] = d.isna().any(axis=1)\n",
+    "    for c in [\"cbp_custody\", \"hhs_care\"]:\n",
+    "        d[c] = d[c].interpolate(limit_direction=\"both\")\n",
+    "    # flows on unreported days are unknown -> keep NaN (never fabricate zeros)\n",
+    "    return d\n",
+    "\n",
+    "def add_metrics(d, backlog_window=7):\n",
+    "    \"\"\"Step 3 & 5: derived capacity metrics + rolling pressure indicators.\"\"\"\n",
+    "    d = d.copy()\n",
+    "    d[\"total_load\"] = d[\"cbp_custody\"] + d[\"hhs_care\"]\n",
+    "    d[\"net_intake\"] = d[\"cbp_to_hhs\"] - d[\"hhs_discharged\"]\n",
+    "    d[\"growth_rate_pct\"] = d[\"total_load\"].pct_change().replace([np.inf, -np.inf], np.nan) * 100\n",
+    "    d[\"cum_net_intake\"] = d[\"net_intake\"].fillna(0).cumsum()   # cumulative over reported days\n",
+    "    for w in (7, 14):\n",
+    "        d[f\"load_ma{w}\"] = d[\"total_load\"].rolling(w).mean()\n",
+    "        d[f\"net_intake_ma{w}\"] = d[\"net_intake\"].rolling(w, min_periods=max(2, w // 2)).mean()\n",
+    "        d[f\"load_std{w}\"] = d[\"total_load\"].rolling(w).std()\n",
+    "    # sustained backlog = 7-day avg net intake > 0 for >= backlog_window consecutive days\n",
+    "    pos = (d[\"net_intake_ma7\"] > 0).fillna(False)\n",
+    "    g = (pos != pos.shift()).cumsum()\n",
+    "    d[\"backlog_flag\"] = pos & (pos.groupby(g).transform(\"size\") >= backlog_window)\n",
+    "    d[\"volatility_14d\"] = d[\"growth_rate_pct\"].rolling(14, min_periods=7).std()\n",
+    "    thr = d[\"total_load\"].quantile(0.75)\n",
+    "    d[\"high_load\"] = d[\"total_load\"] > thr\n",
+    "    # prolonged strain: >= 14 consecutive high-load days\n",
+    "    grp = (d[\"high_load\"] != d[\"high_load\"].shift()).cumsum()\n",
+    "    run = d.groupby(grp)[\"high_load\"].transform(\"size\")\n",
+    "    d[\"strain_window\"] = d[\"high_load\"] & (run >= 14)\n",
+    "    return d\n",
+    "\n",
+    "def resample_metrics(d, rule):\n",
+    "    \"\"\"rule: 'D', 'W', 'M'. Stocks and flows -> average per reported day (flows have gaps, so sums would understate).\"\"\"\n",
+    "    if rule == \"D\": return d\n",
+    "    agg = {\"cbp_custody\":\"mean\",\"hhs_care\":\"mean\",\"total_load\":\"mean\",\n",
+    "           \"cbp_intake\":\"mean\",\"cbp_to_hhs\":\"mean\",\"hhs_discharged\":\"mean\",\"net_intake\":\"mean\"}\n",
+    "    return d.resample(\"ME\" if rule == \"M\" else rule).agg(agg)\n",
+    "\n",
+    "def compute_kpis(d):\n",
+    "    tr, ds = d[\"cbp_to_hhs\"].sum(), d[\"hhs_discharged\"].sum()\n",
+    "    return {\n",
+    "        \"Total Children Under Care (latest)\": float(d[\"total_load\"].iloc[-1]),\n",
+    "        \"Total Children Under Care (avg)\": float(d[\"total_load\"].mean()),\n",
+    "        \"Net Intake Pressure (avg daily transfers - discharges)\": float(d[\"net_intake\"].mean()),\n",
+    "        \"Care Load Volatility Index (CV of load, %)\": float(d[\"total_load\"].std() / d[\"total_load\"].mean() * 100),\n",
+    "        \"Backlog Accumulation Rate (% of days in sustained backlog)\": float(d[\"backlog_flag\"].mean() * 100),\n",
+    "        \"Discharge Offset Ratio (discharges / transfers)\": float(ds / tr) if tr else float(\"nan\"),\n",
+    "    }"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "from uac_utils import *"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 3. Load the dataset\n",
+    "Upload the CSV from the *Access Dataset* link (or set `PATH` to a file / URL)."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "PATH = None   # e.g. \"HHS_Unaccompanied_Alien_Children_Program.csv\" or a direct CSV URL\n",
+    "if PATH is None:\n",
+    "    from google.colab import files\n",
+    "    up = files.upload()\n",
+    "    PATH = list(up.keys())[0]\n",
+    "raw = pd.read_csv(PATH)\n",
+    "print(raw.shape); raw.head()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 4. Data ingestion & structuring"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "df = ingest(raw)\n",
+    "print(\"Date range:\", df['date'].min().date(), \"->\", df['date'].max().date())\n",
+    "df.head()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 5. Data quality & validation"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "report, anomalies = validate(df)\n",
+    "for k, v in report.items(): print(f\"{k:28s}: {v}\")\n",
+    "print(\"\\nFlagged anomalies:\", len(anomalies))\n",
+    "anomalies.head(20)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "daily = build_daily(df)\n",
+    "print(\"Complete daily index:\", len(daily), \"days | imputed days:\", int(daily['imputed'].sum()))\n",
+    "m = add_metrics(daily)\n",
+    "m.head()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 6. Derived healthcare capacity metrics"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "m[[\"total_load\",\"net_intake\",\"growth_rate_pct\",\"backlog_flag\"]].describe().T"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 7. Trend & temporal analysis"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "weekly, monthly = resample_metrics(m, \"W\"), resample_metrics(m, \"M\")\n",
+    "\n",
+    "fig, ax = plt.subplots(3, 1, figsize=(12, 10), sharex=False)\n",
+    "m[\"total_load\"].plot(ax=ax[0], title=\"Daily total system load (CBP + HHS)\")\n",
+    "weekly[\"total_load\"].plot(ax=ax[1], title=\"Weekly average total load\", color=\"tab:orange\")\n",
+    "monthly[\"total_load\"].plot(ax=ax[2], title=\"Monthly average total load\", marker=\"o\", color=\"tab:green\")\n",
+    "plt.tight_layout(); plt.show()"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "# Sustained high-load periods (top quartile) and early vs late comparison\n",
+    "thr = m[\"total_load\"].quantile(0.75)\n",
+    "print(f\"High-load threshold (75th pct): {thr:,.0f}\")\n",
+    "blocks = (m[\"high_load\"] != m[\"high_load\"].shift()).cumsum()\n",
+    "periods = (m[m[\"high_load\"]].groupby(blocks[m[\"high_load\"]])\n",
+    "             .agg(start=(\"total_load\", lambda s: s.index.min()), end=(\"total_load\", lambda s: s.index.max()),\n",
+    "                  days=(\"total_load\",\"size\"), peak=(\"total_load\",\"max\")))\n",
+    "display(periods[periods[\"days\"] >= 14].sort_values(\"days\", ascending=False))\n",
+    "\n",
+    "half = len(m)//2\n",
+    "early, late = m.iloc[:half], m.iloc[half:]\n",
+    "cmp_ = pd.DataFrame({\"Early timeline\": early[[\"total_load\",\"net_intake\",\"cbp_custody\",\"hhs_care\"]].mean(),\n",
+    "                     \"Late timeline\":  late[[\"total_load\",\"net_intake\",\"cbp_custody\",\"hhs_care\"]].mean()})\n",
+    "cmp_[\"Change %\"] = (cmp_[\"Late timeline\"]/cmp_[\"Early timeline\"]-1)*100\n",
+    "display(cmp_.round(1))"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "# Calendar-period comparison: by year and by month-of-year\n",
+    "yr = m.groupby(m.index.year)[[\"total_load\",\"net_intake\"]].mean().round(1)\n",
+    "display(yr)\n",
+    "m.groupby(m.index.month)[\"total_load\"].mean().plot(kind=\"bar\", title=\"Average load by calendar month\", color=\"steelblue\")\n",
+    "plt.xlabel(\"Month\"); plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 8. Pressure & stress identification"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "fig, ax = plt.subplots(2, 1, figsize=(12, 8), sharex=True)\n",
+    "ax[0].plot(m.index, m[\"total_load\"], alpha=.35, label=\"Daily\")\n",
+    "ax[0].plot(m.index, m[\"load_ma7\"], label=\"7-day MA\"); ax[0].plot(m.index, m[\"load_ma14\"], label=\"14-day MA\")\n",
+    "ax[0].fill_between(m.index, m[\"total_load\"].min(), m[\"total_load\"].max(), where=m[\"strain_window\"],\n",
+    "                   color=\"red\", alpha=.12, label=\"Prolonged strain (>=14d high load)\")\n",
+    "ax[0].legend(); ax[0].set_title(\"Total load with rolling averages & strain windows\")\n",
+    "ax[1].plot(m.index, m[\"net_intake_ma7\"], label=\"Net intake 7d MA\")\n",
+    "ax[1].plot(m.index, m[\"net_intake_ma14\"], label=\"Net intake 14d MA\"); ax[1].axhline(0, color=\"k\", lw=.8)\n",
+    "ax[1].fill_between(m.index, m[\"net_intake_ma7\"].min(), m[\"net_intake_ma7\"].max(), where=m[\"backlog_flag\"],\n",
+    "                   color=\"orange\", alpha=.2, label=\"Sustained backlog\")\n",
+    "ax[1].legend(); ax[1].set_title(\"Net daily intake (transfers into HHS - discharges)\")\n",
+    "plt.tight_layout(); plt.show()\n",
+    "\n",
+    "m[\"volatility_14d\"].plot(title=\"14-day volatility of daily growth rate (%)\", color=\"purple\"); plt.show()\n",
+    "print(\"Strain-window days:\", int(m['strain_window'].sum()), \"| Backlog days:\", int(m['backlog_flag'].sum()))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 9. CBP vs HHS comparison & backlog trends"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "fig, ax = plt.subplots(1, 2, figsize=(14, 4))\n",
+    "m[[\"cbp_custody\",\"hhs_care\"]].plot(ax=ax[0], title=\"CBP custody vs HHS care load\")\n",
+    "m[\"cum_net_intake\"].plot(ax=ax[1], title=\"Cumulative net intake (backlog build-up)\", color=\"crimson\")\n",
+    "plt.tight_layout(); plt.show()\n",
+    "print(\"Correlation matrix\"); display(m[[\"cbp_intake\",\"cbp_custody\",\"cbp_to_hhs\",\"hhs_care\",\"hhs_discharged\"]].corr().round(2))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 10. Key Performance Indicators"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "kpis = compute_kpis(m)\n",
+    "kpi_df = pd.DataFrame({\"KPI\": kpis.keys(), \"Value\": [round(v,2) for v in kpis.values()]})\n",
+    "kpi_df"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 11. Streamlit dashboard\n",
+    "Cells below write `app.py` and serve it through a public tunnel. Core modules: System Load Overview, CBP vs HHS comparison, Net Intake & Backlog trends, KPI cards. Capabilities: date range selector, metric toggles, time granularity filter."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "%%writefile app.py\n",
+    "import streamlit as st, pandas as pd, plotly.graph_objects as go\n",
+    "from uac_utils import *\n",
+    "\n",
+    "st.set_page_config(page_title=\"UAC Care Load Analytics\", layout=\"wide\")\n",
+    "st.title(\"System Capacity & Care Load Analytics \u2014 Unaccompanied Children\")\n",
+    "\n",
+    "@st.cache_data\n",
+    "def load(src):\n",
+    "    return add_metrics(build_daily(ingest(pd.read_csv(src))))\n",
+    "\n",
+    "up = st.sidebar.file_uploader(\"Dataset CSV (optional)\", type=\"csv\")\n",
+    "try:\n",
+    "    data = load(up if up else \"dataset.csv\")\n",
+    "except Exception as e:\n",
+    "    st.warning(f\"Upload the dataset CSV in the sidebar. ({e})\"); st.stop()\n",
+    "\n",
+    "st.sidebar.header(\"Filters\")\n",
+    "lo, hi = data.index.min().date(), data.index.max().date()\n",
+    "rng = st.sidebar.date_input(\"Date range\", (lo, hi), min_value=lo, max_value=hi)\n",
+    "if len(rng) != 2: st.stop()\n",
+    "gran = st.sidebar.radio(\"Time granularity\", [\"Daily\", \"Weekly\", \"Monthly\"])\n",
+    "opts = {\"Total load\":\"total_load\",\"CBP custody\":\"cbp_custody\",\"HHS care\":\"hhs_care\",\n",
+    "        \"Net intake\":\"net_intake\",\"Transfers CBP\u2192HHS\":\"cbp_to_hhs\",\"Discharges\":\"hhs_discharged\",\"CBP intake\":\"cbp_intake\"}\n",
+    "sel = st.sidebar.multiselect(\"Metrics\", list(opts), default=[\"Total load\",\"CBP custody\",\"HHS care\"])\n",
+    "\n",
+    "d = data.loc[str(rng[0]):str(rng[1])]\n",
+    "dg = resample_metrics(d, {\"Daily\":\"D\",\"Weekly\":\"W\",\"Monthly\":\"M\"}[gran])\n",
+    "\n",
+    "k = compute_kpis(d)\n",
+    "cols = st.columns(len(k))\n",
+    "for c, (n, v) in zip(cols, k.items()):\n",
+    "    c.metric(n.split(\" (\")[0], f\"{v:,.1f}\", help=n)\n",
+    "\n",
+    "def line(df, cols_, title):\n",
+    "    f = go.Figure()\n",
+    "    for lbl in cols_:\n",
+    "        f.add_trace(go.Scatter(x=df.index, y=df[opts[lbl]], name=lbl))\n",
+    "    f.update_layout(title=title, height=380, margin=dict(t=40,b=10)); return f\n",
+    "\n",
+    "t1, t2, t3, t4 = st.tabs([\"System Load Overview\", \"CBP vs HHS\", \"Net Intake & Backlog\", \"Data\"])\n",
+    "with t1:\n",
+    "    st.plotly_chart(line(dg, sel or [\"Total load\"], f\"{gran} selected metrics\"), use_container_width=True)\n",
+    "    ov = go.Figure(go.Scatter(x=d.index, y=d[\"total_load\"], name=\"Total load\"))\n",
+    "    ov.add_trace(go.Scatter(x=d.index, y=d[\"load_ma7\"], name=\"7d MA\")); ov.add_trace(go.Scatter(x=d.index, y=d[\"load_ma14\"], name=\"14d MA\"))\n",
+    "    ov.update_layout(title=\"Total load with rolling averages\", height=350); st.plotly_chart(ov, use_container_width=True)\n",
+    "with t2:\n",
+    "    st.plotly_chart(line(dg, [\"CBP custody\",\"HHS care\"], \"CBP vs HHS care load\"), use_container_width=True)\n",
+    "with t3:\n",
+    "    b = go.Figure(go.Bar(x=dg.index, y=dg[\"net_intake\"], name=\"Net intake\"))\n",
+    "    b.update_layout(title=f\"{gran} avg daily net intake (transfers \u2212 discharges)\", height=350); st.plotly_chart(b, use_container_width=True)\n",
+    "    cs = go.Figure(go.Scatter(x=d.index, y=d[\"cum_net_intake\"], name=\"Cumulative net intake\", line=dict(color=\"crimson\")))\n",
+    "    cs.update_layout(title=\"Cumulative net intake (backlog build-up)\", height=350); st.plotly_chart(cs, use_container_width=True)\n",
+    "    st.caption(f\"Sustained-backlog days: {int(d['backlog_flag'].sum())} | Prolonged-strain days: {int(d['strain_window'].sum())}\")\n",
+    "with t4:\n",
+    "    st.dataframe(dg.round(2)); st.download_button(\"Download CSV\", dg.to_csv().encode(), \"uac_metrics.csv\")"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "raw.to_csv(\"dataset.csv\", index=False)   # app reads this by default\n",
+    "!npm install -g localtunnel > /dev/null 2>&1\n",
+    "import subprocess, time, urllib.request\n",
+    "subprocess.Popen(\"streamlit run app.py --server.port 8501 --server.headless true > streamlit.log 2>&1\", shell=True)\n",
+    "time.sleep(6)\n",
+    "print(\"Tunnel password (paste on the localtunnel page):\", urllib.request.urlopen(\"https://ipv4.icanhazip.com\").read().decode().strip())\n",
+    "!npx localtunnel --port 8501"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 12. Deliverables (auto-filled from your data)\n",
+    "### 12a. Research paper \u2014 summary of EDA, insights, recommendations"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "from IPython.display import Markdown\n",
+    "k = kpis\n",
+    "peak_day = m[\"total_load\"].idxmax(); low_day = m[\"total_load\"].idxmin()\n",
+    "trend = \"increased\" if cmp_.loc[\"total_load\",\"Change %\"] > 0 else \"decreased\"\n",
+    "paper = f'''\n",
+    "## Research Paper: System Capacity & Care Load Analytics for UAC\n",
+    "\n",
+    "**1. Data & Method.** {len(m):,} daily records ({m.index.min().date()} to {m.index.max().date()}) were ingested, indexed on a complete daily calendar\n",
+    "({int(m['imputed'].sum())} imputed days), and validated ({report['duplicate_dates']} duplicate dates; {report['transfers_gt_cbp_custody']} days transfers > CBP custody;\n",
+    "{report['discharges_gt_hhs_care']} days discharges > HHS care).\n",
+    "\n",
+    "**2. EDA findings.**\n",
+    "- Average total system load was **{k['Total Children Under Care (avg)']:,.0f}** children; latest value **{k['Total Children Under Care (latest)']:,.0f}**.\n",
+    "- Peak load **{m['total_load'].max():,.0f}** on {peak_day.date()}; minimum **{m['total_load'].min():,.0f}** on {low_day.date()}.\n",
+    "- Average load {trend} by **{abs(cmp_.loc['total_load','Change %']):.1f}%** between the early and late halves of the timeline.\n",
+    "- Average daily net intake: **{k['Net Intake Pressure (avg daily transfers - discharges)']:+.1f}** children/day.\n",
+    "- Discharge offset ratio: **{k['Discharge Offset Ratio (discharges / transfers)']:.2f}** (below 1.0 means discharges do not fully offset inflow).\n",
+    "- Load volatility (CV): **{k['Care Load Volatility Index (CV of load, %)']:.1f}%**; sustained-backlog days: **{k['Backlog Accumulation Rate (% of days in sustained backlog)']:.1f}%** of the period;\n",
+    "  prolonged-strain days: **{int(m['strain_window'].sum())}**.\n",
+    "\n",
+    "**3. Insights.** Strain concentrates in identifiable windows (see strain shading) where 7- and 14-day net intake stays positive, so load builds faster than discharges relieve it.\n",
+    "CBP custody reacts quickly to intake surges, while HHS care load lags and decays slowly, so capacity pressure persists after an influx ends.\n",
+    "\n",
+    "**4. Recommendations.**\n",
+    "1. Trigger surge-staffing and shelter activation when 7-day net intake MA stays > 0 for 7+ days (backlog flag).\n",
+    "2. Prioritise sponsor-vetting throughput to raise the discharge offset ratio toward 1.0.\n",
+    "3. Plan capacity against the 75th-percentile load ({m['total_load'].quantile(.75):,.0f}) rather than the average.\n",
+    "4. Monitor the volatility index as an early-warning signal; fix reporting anomalies at source.\n",
+    "\n",
+    "**5. Limitations.** Descriptive analysis only; missing days are interpolated; no sponsor-side or length-of-stay data.\n",
+    "'''\n",
+    "Markdown(paper)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "### 12b. Executive summary for government stakeholders"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "Markdown(f'''\n",
+    "## Executive Summary\n",
+    "- **Current load:** {k['Total Children Under Care (latest)']:,.0f} children in the CBP+HHS system (average {k['Total Children Under Care (avg)']:,.0f}).\n",
+    "- **Pressure:** net intake averaged {k['Net Intake Pressure (avg daily transfers - discharges)']:+.1f}/day; the system was in sustained backlog on {k['Backlog Accumulation Rate (% of days in sustained backlog)']:.0f}% of days.\n",
+    "- **Relief capacity:** discharges offset {k['Discharge Offset Ratio (discharges / transfers)']*100:.0f}% of transfers into HHS.\n",
+    "- **Action:** adopt backlog-based early-warning triggers, expand sponsor-placement throughput, and plan capacity at peak-quartile levels.\n",
+    "''')"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "metadata": {},
+   "execution_count": null,
+   "outputs": [],
+   "source": [
+    "# Save processed outputs\n",
+    "m.to_csv(\"uac_processed_metrics.csv\"); kpi_df.to_csv(\"uac_kpis.csv\", index=False)\n",
+    "from google.colab import files\n",
+    "files.download(\"uac_processed_metrics.csv\"); files.download(\"uac_kpis.csv\")"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "name": "python3",
+   "display_name": "Python 3",
+   "language": "python"
+  },
+  "colab": {
+   "provenance": []
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
